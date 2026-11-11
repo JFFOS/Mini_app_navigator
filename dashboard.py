@@ -14,6 +14,7 @@ second place to press the same thing.
 import html
 import json
 import os
+import shlex
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -23,6 +24,7 @@ from config import (Config, Group, Program, Schedule, KIND_PYTHON, KIND_SHELL,
                     SCHEDULE_ACTIONS, DAY_NAMES)
 from process_manager import ProcessManager
 from scheduler import Scheduler
+import projects as project_finder
 
 LOG_TAIL_BYTES = 40_000
 
@@ -635,6 +637,11 @@ STYLE = """
   .chip a { color: inherit; text-decoration: none; }
   a.name { color: inherit; text-decoration: none; }
   a.name:hover { text-decoration: underline; }
+  .penv { font-size: 11px; color: color-mix(in srgb, CanvasText 55%, transparent); }
+  .penv.none { font-style: italic; }
+  .padded { font-size: 11px; font-weight: 600; color: #1f8f4d; }
+  .pfilter { max-width: 280px; padding: 6px 10px; font-size: 13px; }
+  .member[hidden] { display: none; }
 """
 
 SCRIPT = """
@@ -642,6 +649,13 @@ SCRIPT = """
     const editor = btn.closest('.card').querySelector('.editor');
     editor.hidden = !editor.hidden;
     if (!editor.hidden) editor.querySelector('input')?.focus();
+  }
+
+  function filterProjects(box) {
+    const q = box.value.trim().toLowerCase();
+    box.closest('.members').querySelectorAll('.member').forEach(m => {
+      m.hidden = !!q && !m.textContent.toLowerCase().includes(q);
+    });
   }
 
   function toggleGroupEdit(btn) {
@@ -816,6 +830,128 @@ def _group_chip(config: Config, prog: Program) -> str:
             f'{html.escape(group.name)}</a></span>')
 
 
+# ---------- project terminals ----------
+
+DEFAULT_TERMINAL_GROUP = "Terminal"
+
+
+def _terminal_args(path: str, env: str, mode: str) -> str:
+    return " ".join(shlex.quote(a) for a in (path, env, mode))
+
+
+def _terminal_entries(config: Config) -> dict:
+    """(project dir, mode) -> Program, for terminals already added."""
+    found = {}
+    script = shlex.quote(project_finder.TERMINAL_SCRIPT)
+    for prog in config.programs:
+        if prog.target != script:
+            continue
+        try:
+            parts = shlex.split(prog.args)
+        except ValueError:
+            continue
+        if parts:
+            mode = parts[2] if len(parts) > 2 else project_finder.MODE_SHELL
+            found[(os.path.normpath(parts[0]), mode)] = prog
+    return found
+
+
+def _add_terminals(config: Config, raw: dict) -> str:
+    """Create Terminal / Claude entries for each ticked project.
+
+    Returns the id of the group they went into ("" for none). Entries that
+    already exist are left as they are (and moved into the group), so ticking
+    a project twice never makes a second copy.
+    """
+    paths = [os.path.normpath(p) for p in raw.get("project", []) if p.strip()]
+    # One window per project: a terminal, with Claude started in it unless
+    # the box was unticked.
+    modes = [project_finder.MODE_CLAUDE if raw.get("claude")
+             else project_finder.MODE_SHELL]
+    if not paths or not modes:
+        return ""
+    group_name = (raw.get("group_name", [""])[0] or "").strip()
+    group = None
+    if group_name:
+        group = next((g for g in config.groups
+                      if g.name.strip().lower() == group_name.lower()), None)
+        if group is None:
+            group = Group(name=group_name)
+            config.groups.append(group)
+    found = {p.path: p for p in project_finder.discover()}
+    existing = _terminal_entries(config)
+    script = shlex.quote(project_finder.TERMINAL_SCRIPT)
+    for path in paths:
+        if not os.path.isdir(path):
+            continue
+        proj = found.get(path) or project_finder.Project(
+            name=os.path.basename(path), path=path)
+        for mode in modes:
+            prog = existing.get((path, mode))
+            if prog is None:
+                prog = Program(
+                    name=f"{proj.name} \u00b7 {project_finder.MODE_LABELS[mode]}",
+                    kind=KIND_SHELL, target=script,
+                    args=_terminal_args(path, proj.env, mode), cwd=path)
+                config.programs.append(prog)
+            if group is not None:
+                prog.group = group.id
+    config.save()
+    return group.id if group else ""
+
+
+def _terminals_form(config: Config) -> str:
+    """Pick projects to get a Terminal and/or Claude window, env activated."""
+    projects = project_finder.discover()
+    if not projects:
+        return ('<p class="empty">No projects found in '
+                f'<code>{html.escape(project_finder.PROJECTS_DIR)}</code>.</p>')
+    existing = _terminal_entries(config)
+    pills = []
+    for proj in projects:
+        have = [project_finder.MODE_LABELS[m] for m in project_finder.MODE_LABELS
+                if (proj.path, m) in existing]
+        env = proj.env_label()
+        note = (f'<span class="penv">{html.escape(env)}</span>' if env else
+                '<span class="penv none">no env</span>')
+        added = (f'<span class="padded">\u2713 {" + ".join(have)}</span>'
+                 if have else '')
+        tip = proj.path + (" \u2014 " + proj.env if proj.env else "")
+        pills.append(
+            f'<label class="member" title="{html.escape(tip)}">'
+            f'<input type="checkbox" name="project" value="{html.escape(proj.path)}">'
+            f'{html.escape(proj.name)} {note}{added}</label>')
+    return f"""
+  <form class="add" method="post" action="/terminals">
+    <div class="members">
+      <div class="members-title">Projects
+        <span class="hint">Most recently used first. The env is the one the
+          project's interpreter is set to (read from its settings — the IDE is
+          not opened), or a conda env with the project's name. Hover a project
+          for its full path.</span>
+      </div>
+      <input class="pfilter" type="search" placeholder="Filter projects\u2026"
+             oninput="filterProjects(this)">
+      <div class="member-list">{''.join(pills)}</div>
+    </div>
+    <div class="row">
+      <label>Each project opens
+        <label class="toggle"><input type="checkbox" name="claude" checked>
+          <span>a Terminal window with Claude started in it</span></label>
+        <span class="hint">Untick for a plain Terminal window. Either way the
+          env is active, and quitting Claude leaves you at its shell prompt.</span>
+      </label>
+      <label>Group
+        <input name="group_name" value="{DEFAULT_TERMINAL_GROUP}"
+               placeholder="leave empty for no group">
+        <span class="hint">Created if it doesn't exist. Its <b>Launch All</b>
+          opens every window at once; <b>Stop All</b> closes them.</span>
+      </label>
+    </div>
+    <button class="btn submit" type="submit">Add project terminals</button>
+  </form>"""
+
+
 def _page(config: Config, procs: ProcessManager, sched: Scheduler) -> str:
     """Programs tab: every program, and the form to add one."""
     cards = "\n".join(_card(p, procs, sched, config) for p in config.programs)
@@ -824,6 +960,9 @@ def _page(config: Config, procs: ProcessManager, sched: Scheduler) -> str:
     body = f"""
   {empty}
   <div class="grid">{cards}</div>
+
+  <h2>Add project terminals</h2>
+  {_terminals_form(config)}
 
   <h2>Add mini program</h2>
   <form class="add" method="post" action="/add">
@@ -1159,6 +1298,9 @@ class DashboardServer:
                             server.config.remove(prog.id)
                     back = "/schedules" if action in SCHEDULE_FORM_ACTIONS else "/"
                     self._done(form.get("id", ""), back)
+                elif self.path == "/terminals":
+                    gid = _add_terminals(server.config, self._read_form_multi())
+                    self._redirect(f"/groups#g-{gid}" if gid else "/")
                 elif self.path == "/group":
                     # Group edits change the shape of the page (sections gain
                     # and lose cards), so these always answer with a reload

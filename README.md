@@ -26,6 +26,9 @@ in a local web dashboard opened from the menu, split into three tabs —
 - 🗂 **Groups** — collapse a set of programs into one menu bar entry that
   launches, stops and restarts all of them together, and hide a whole group
   from the menu when you only manage it from the dashboard — see below
+- 💻 **Project terminals** — tick projects and get a Terminal window (and/or
+  Claude Code) in each folder with its conda env activated, grouped so they
+  all open together — no IDE needed — see below
 - 🌐 Local web dashboard (stdlib only), tabbed into Programs / Groups / Schedules
 - 🔁 Launch-at-login toggle
 - 💤 On-demand loading — the dashboard web server starts only when opened,
@@ -126,6 +129,39 @@ To pause every rule at once — for a holiday, say — click **Schedules: On** i
 the menu bar menu; it then reads **Schedules: Off (all paused)** until clicked
 again, and the Schedules tab says which state you're in. Rules are left as they are; slots that come due while paused
 are skipped (and logged as such) rather than fired later when you turn it back on.
+
+## Project terminals
+
+Under **Add project terminals** on the Programs tab, tick the projects you work
+in and press **Add project terminals**. Each project becomes one program, named
+e.g. `Lucky · Claude`, which opens a single Terminal window that:
+
+1. is in the project folder,
+2. has the project's env activated (`conda activate …`, or a venv's `activate`),
+3. runs `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1 claude` — quit Claude and
+   you're at the shell prompt, env still active.
+
+Untick **…with Claude started in it** to get plain terminals (`Lucky · Terminal`)
+instead.
+
+They all go into one group — **Terminal** by default — so its **Launch All**
+opens every window at once and **Stop All** closes them. An entry reads
+*running* while its window is open, **Stop** closes the window (ending Claude
+first, so Terminal doesn't ask), and closing the window yourself flips it to
+*stopped*.
+
+The project list is `~/PycharmProjects/*` plus PyCharm's recent projects, most
+recently used first, and each project's env is the interpreter PyCharm has set
+for it. PyCharm is **not** started: its settings files (`.idea/misc.xml`,
+`jdk.table.xml`, `recentProjects.xml`) are only read. A project with no
+interpreter set falls back to a conda env with its own folder name, then a
+`.venv`/`venv` folder inside it. To use a different env, **Edit** the entry and
+change the second argument (an env folder, or an env name).
+
+The window is opened by `project_terminal.command`, which can also be run by
+hand: `./project_terminal.command <project dir> [env] [shell|claude]`. The first
+time, macOS asks whether the navigator may control Terminal; allow it (System
+Settings → Privacy & Security → Automation).
 
 ## Liveness probes
 
