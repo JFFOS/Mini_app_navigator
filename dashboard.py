@@ -408,6 +408,7 @@ def _card(p: Program, procs: ProcessManager, sched: Scheduler,
     else:
         probe_line = ''
     sched_line = _schedule_summary(p, sched)
+    env_line = _env_picker(p, running)
     py_sel = ' selected' if p.kind == KIND_PYTHON else ''
     sh_sel = '' if p.kind == KIND_PYTHON else ' selected'
     auto_checked = ' checked' if p.auto_launch else ''
@@ -477,6 +478,7 @@ def _card(p: Program, procs: ProcessManager, sched: Scheduler,
         <code>{html.escape(p.target)}</code></div>
       {f'<div class="meta args">args: <code>{html.escape(p.args)}</code></div>' if p.args else ''}
       {f'<div class="meta cwd">cwd: <code>{html.escape(p.cwd)}</code></div>' if p.cwd else ''}
+      {env_line}
       {url_line}
       {probe_line}
       {sched_line}
@@ -642,6 +644,15 @@ STYLE = """
   .padded { font-size: 11px; font-weight: 600; color: #1f8f4d; }
   .pfilter { max-width: 280px; padding: 6px 10px; font-size: 13px; }
   .member[hidden] { display: none; }
+  .envform { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .envform label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
+  .envform select, .penvsel { padding: 3px 6px; font-size: 12px; max-width: 260px; }
+  .member > label { display: inline-flex; align-items: center; gap: 6px;
+                    font: inherit; cursor: pointer; }
+  /* A project's env menu takes the place of its env note once it is ticked. */
+  .member .penvsel { display: none; }
+  .member:has(input:checked) .penvsel { display: inline-block; }
+  .member:has(input:checked) .penv { display: none; }
 """
 
 SCRIPT = """
@@ -654,7 +665,8 @@ SCRIPT = """
   function filterProjects(box) {
     const q = box.value.trim().toLowerCase();
     box.closest('.members').querySelectorAll('.member').forEach(m => {
-      m.hidden = !!q && !m.textContent.toLowerCase().includes(q);
+      // Only the label: the env menu's text would match nearly any search.
+      m.hidden = !!q && !m.querySelector('label').textContent.toLowerCase().includes(q);
     });
   }
 
@@ -678,12 +690,12 @@ SCRIPT = """
        .forEach(b => { b.checked = want.includes(Number(b.value)); });
   }
 
-  // Schedule edits and the auto-launch toggle re-render just their own card,
+  // Schedule edits, the env menu and the auto-launch toggle re-render just their own card,
   // so the panel stays open, the page keeps its scroll, and a run of edits
   // doesn't fight a full reload each time.
   document.addEventListener('submit', ev => {
     const form = ev.target;
-    if (form.matches('.rule, .autoform')) inlineSubmit(ev, form);
+    if (form.matches('.rule, .autoform, .envform')) inlineSubmit(ev, form);
   });
 
   // Both pages that submit in place do it the same way; they differ only in
@@ -839,29 +851,116 @@ def _terminal_args(path: str, env: str, mode: str) -> str:
     return " ".join(shlex.quote(a) for a in (path, env, mode))
 
 
+def _terminal_parts(prog: Program):
+    """A project terminal's [dir, env, mode, ...], or None for anything else.
+
+    Args are run by a shell, so a hand-typed ~ or $HOME is expanded here the
+    same way; they are written back quoted, where it no longer would be.
+    """
+    if prog.target != shlex.quote(project_finder.TERMINAL_SCRIPT):
+        return None
+    try:
+        parts = shlex.split(prog.args)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    parts += ["", project_finder.MODE_SHELL][len(parts) - 1:]
+    for i in (0, 1):
+        parts[i] = os.path.expanduser(os.path.expandvars(parts[i]))
+    parts[0] = os.path.normpath(parts[0])
+    return parts
+
+
 def _terminal_entries(config: Config) -> dict:
     """(project dir, mode) -> Program, for terminals already added."""
     found = {}
-    script = shlex.quote(project_finder.TERMINAL_SCRIPT)
     for prog in config.programs:
-        if prog.target != script:
-            continue
-        try:
-            parts = shlex.split(prog.args)
-        except ValueError:
-            continue
+        parts = _terminal_parts(prog)
         if parts:
-            mode = parts[2] if len(parts) > 2 else project_finder.MODE_SHELL
-            found[(os.path.normpath(parts[0]), mode)] = prog
+            found[(parts[0], parts[2])] = prog
     return found
+
+
+# What the env menus submit for "no env": a blank value is dropped when the
+# form is parsed, and no env path or name is a lone dash.
+NO_ENV = "-"
+
+
+def _env_choices(path: str, shared: list) -> list:
+    """The envs offered for a project: its own venvs first, then the rest."""
+    own = project_finder.local_envs(path)
+    return own + [e for e in shared if e not in own]
+
+
+def _env_options(path: str, choices: list, selected=None, detected: str = "") -> str:
+    """<option>s for a project's env menu; selected=None selects nothing."""
+    labels = [project_finder.env_label(e, path) for e in choices]
+    options = [(NO_ENV, "no env")]
+    for env, label in zip(choices, labels):
+        if labels.count(label) > 1:   # e.g. two conda installs' "base"
+            label += f" ({project_finder.tilde(env)})"
+        if env == detected:
+            label += " (detected)"
+        options.append((env, label))
+    if selected and selected not in choices:
+        # A name typed by hand, or an env that has since been deleted.
+        gone = " (missing)" if os.path.isabs(selected) \
+            and not os.path.isdir(selected) else ""
+        options.insert(1, (selected,
+                           project_finder.env_label(selected, path) + gone))
+    current = None if selected is None else (selected or NO_ENV)
+    return "".join(
+        f'<option value="{html.escape(value)}"'
+        f'{" selected" if value == current else ""}>{html.escape(label)}</option>'
+        for value, label in options)
+
+
+def _env_picker(prog: Program, running: bool) -> str:
+    """The env menu on a project terminal's card ("" for other programs)."""
+    parts = _terminal_parts(prog)
+    if parts is None:
+        return ''
+    path, env = parts[0], parts[1]
+    options = _env_options(path, _env_choices(path, project_finder.shared_envs()),
+                           env, project_finder.project_env(path))
+    note = ('<span class="hint">a change applies when the window is next opened'
+            '</span>' if running else '')
+    return f"""
+      <form method="post" action="/action" class="envform">
+        <input type="hidden" name="id" value="{prog.id}">
+        <input type="hidden" name="action" value="set_env">
+        <label>Env <select name="env" autocomplete="off"
+               onchange="this.form.requestSubmit()">{options}</select></label>
+        {note}
+      </form>"""
+
+
+def _set_terminal_env(prog: Program, value: str, shared=None) -> bool:
+    """Point a project terminal at the env picked from its menu.
+
+    Only envs the menu offers are accepted. Doesn't save; returns whether the
+    entry changed.
+    """
+    parts = _terminal_parts(prog)
+    if parts is None or not value:
+        return False
+    if shared is None:
+        shared = project_finder.shared_envs()
+    env = "" if value == NO_ENV else value
+    if env == parts[1] or (env and env not in _env_choices(parts[0], shared)):
+        return False
+    parts[1] = env
+    prog.args = shlex.join(parts)
+    return True
 
 
 def _add_terminals(config: Config, raw: dict) -> str:
     """Create Terminal / Claude entries for each ticked project.
 
     Returns the id of the group they went into ("" for none). Entries that
-    already exist are left as they are (and moved into the group), so ticking
-    a project twice never makes a second copy.
+    already exist are kept (and moved into the group), so ticking a project
+    twice never makes a second copy; their env changes only if one was picked.
     """
     paths = [os.path.normpath(p) for p in raw.get("project", []) if p.strip()]
     # One window per project: a terminal, with Claude started in it unless
@@ -880,6 +979,7 @@ def _add_terminals(config: Config, raw: dict) -> str:
             config.groups.append(group)
     found = {p.path: p for p in project_finder.discover()}
     existing = _terminal_entries(config)
+    shared = project_finder.shared_envs()
     script = shlex.quote(project_finder.TERMINAL_SCRIPT)
     for path in paths:
         if not os.path.isdir(path):
@@ -889,11 +989,19 @@ def _add_terminals(config: Config, raw: dict) -> str:
         for mode in modes:
             prog = existing.get((path, mode))
             if prog is None:
+                # The project's other terminal, if it has one, already has
+                # its env chosen; otherwise start from the detected one.
+                sibling = next((existing[(path, m)]
+                                for m in project_finder.MODE_LABELS
+                                if (path, m) in existing), None)
+                env = _terminal_parts(sibling)[1] if sibling else proj.env
                 prog = Program(
                     name=f"{proj.name} \u00b7 {project_finder.MODE_LABELS[mode]}",
                     kind=KIND_SHELL, target=script,
-                    args=_terminal_args(path, proj.env, mode), cwd=path)
+                    args=_terminal_args(path, env, mode), cwd=path)
                 config.programs.append(prog)
+            # Nothing picked (the default) leaves the env as it is.
+            _set_terminal_env(prog, raw.get(f"env:{path}", [""])[0], shared)
             if group is not None:
                 prog.group = group.id
     config.save()
@@ -907,6 +1015,7 @@ def _terminals_form(config: Config) -> str:
         return ('<p class="empty">No projects found in '
                 f'<code>{html.escape(project_finder.PROJECTS_DIR)}</code>.</p>')
     existing = _terminal_entries(config)
+    shared = project_finder.shared_envs()
     pills = []
     for proj in projects:
         have = [project_finder.MODE_LABELS[m] for m in project_finder.MODE_LABELS
@@ -917,18 +1026,25 @@ def _terminals_form(config: Config) -> str:
         added = (f'<span class="padded">\u2713 {" + ".join(have)}</span>'
                  if have else '')
         tip = proj.path + (" \u2014 " + proj.env if proj.env else "")
+        default = ("keep env as set" if have else
+                   f"{env} (detected)" if env else "no env detected")
+        options = _env_options(proj.path, _env_choices(proj.path, shared))
         pills.append(
-            f'<label class="member" title="{html.escape(tip)}">'
+            f'<span class="member" title="{html.escape(tip)}"><label>'
             f'<input type="checkbox" name="project" value="{html.escape(proj.path)}">'
-            f'{html.escape(proj.name)} {note}{added}</label>')
+            f'{html.escape(proj.name)} {note}{added}</label>'
+            f'<select class="penvsel" name="env:{html.escape(proj.path)}" '
+            f'aria-label="Env for {html.escape(proj.name)}">'
+            f'<option value="">{html.escape(default)}</option>{options}'
+            f'</select></span>')
     return f"""
   <form class="add" method="post" action="/terminals">
     <div class="members">
       <div class="members-title">Projects
         <span class="hint">Most recently used first. The env is the one the
           project's interpreter is set to (read from its settings — the IDE is
-          not opened), or a conda env with the project's name. Hover a project
-          for its full path.</span>
+          not opened), or a conda env with the project's name; tick a project
+          to pick a different one. Hover a project for its full path.</span>
       </div>
       <input class="pfilter" type="search" placeholder="Filter projects\u2026"
              oninput="filterProjects(this)">
@@ -1273,13 +1389,16 @@ class DashboardServer:
                             prog.cwd = form.get("cwd", "").strip()
                             prog.url = form.get("url", "").strip()
                             prog.probe = form.get("probe", "").strip()
-                            prog.group = _valid_group(server.config,
-                                                      form.get("group"))
+                            # The card's editor has no group field (groups are
+                            # picked on the Groups tab), so the group is kept.
                             server.config.save()
                         elif action == "set_auto":
                             # Unchecked boxes aren't submitted at all.
                             prog.auto_launch = bool(form.get("auto"))
                             server.config.save()
+                        elif action == "set_env":
+                            if _set_terminal_env(prog, form.get("env", "")):
+                                server.config.save()
                         elif action == "add_schedule":
                             prog.schedules.append(_schedule_from_form(form, raw))
                             server.config.save()

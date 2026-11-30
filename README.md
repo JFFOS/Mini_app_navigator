@@ -155,8 +155,13 @@ recently used first, and each project's env is the interpreter PyCharm has set
 for it. PyCharm is **not** started: its settings files (`.idea/misc.xml`,
 `jdk.table.xml`, `recentProjects.xml`) are only read. A project with no
 interpreter set falls back to a conda env with its own folder name, then a
-`.venv`/`venv` folder inside it. To use a different env, **Edit** the entry and
-change the second argument (an env folder, or an env name).
+`.venv`/`venv` folder inside it.
+
+To use a different env, pick it from the **Env** menu on the terminal's card, or
+from the menu that appears next to a project when you tick it. The menus list
+every conda env, the venvs inside the project, the interpreters PyCharm knows
+about, and *no env*. A change applies the next time the window is opened; a
+window that is already open keeps the env it started with.
 
 The window is opened by `project_terminal.command`, which can also be run by
 hand: `./project_terminal.command <project dir> [env] [shell|claude]`. The first

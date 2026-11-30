@@ -32,6 +32,9 @@ CONDA_BASES = [os.path.join(HOME, d) for d in
                ("anaconda3", "miniconda3", "miniforge3", "mambaforge")] + \
               ["/opt/anaconda3", "/opt/miniconda3", "/opt/homebrew/anaconda3"]
 
+# Where conda records every env it has created, wherever it lives.
+CONDA_ENVS_FILE = os.path.join(HOME, ".conda", "environments.txt")
+
 # The bundled helper that opens and tracks the Terminal window.
 TERMINAL_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "project_terminal.command")
@@ -48,14 +51,24 @@ class Project:
     last_used: int = 0     # ms timestamp from PyCharm, 0 when unknown
 
     def env_label(self) -> str:
-        if not self.env:
-            return ""
-        if os.path.isdir(os.path.join(self.env, "conda-meta")):
-            # A conda base install has no "envs/<name>" parent.
-            parent = os.path.basename(os.path.dirname(self.env))
-            return os.path.basename(self.env) if parent == "envs" else "base"
-        return os.path.relpath(self.env, self.path) \
-            if self.env.startswith(self.path + os.sep) else self.env
+        return env_label(self.env, self.path)
+
+
+def env_label(env: str, project_dir: str = "") -> str:
+    """Short display name for an env: conda name, or a venv's path."""
+    if not env:
+        return ""
+    if os.path.isdir(os.path.join(env, "conda-meta")):
+        # A conda base install has no "envs/<name>" parent.
+        parent = os.path.basename(os.path.dirname(env))
+        return os.path.basename(env) if parent == "envs" else "base"
+    if project_dir and env.startswith(project_dir + os.sep):
+        return os.path.relpath(env, project_dir)
+    return tilde(env)
+
+
+def tilde(path: str) -> str:
+    return "~" + path[len(HOME):] if path.startswith(HOME + os.sep) else path
 
 
 def _expand(value: str, project_dir: str = "") -> str:
@@ -155,6 +168,45 @@ def _project_env(project_dir: str, sdks: Dict[str, str]) -> str:
         if os.path.isfile(os.path.join(candidate, "bin", "activate")):
             return candidate
     return ""
+
+
+def project_env(project_dir: str) -> str:
+    """The env detected for one project ("" when there is none)."""
+    return _project_env(project_dir, _sdk_table())
+
+
+def shared_envs() -> List[str]:
+    """Every env on this Mac a terminal could use, sorted by label.
+
+    Conda's own list, the usual conda install folders (which catch envs that
+    list has lost), and interpreters PyCharm knows about (which adds venvs).
+    Envs deleted since they were recorded are left out.
+    """
+    found = []
+    try:
+        with open(CONDA_ENVS_FILE, encoding="utf-8") as f:
+            found += [line.strip() for line in f]
+    except (OSError, UnicodeDecodeError):
+        pass
+    for base in CONDA_BASES:
+        found += [base] + glob.glob(os.path.join(base, "envs", "*"))
+    found = [p for p in found
+             if p and os.path.isdir(os.path.join(p, "conda-meta"))]
+    # Project-relative interpreters don't start with "/"; local_envs finds them.
+    found += [_env_prefix(py) for py in _sdk_table().values()
+              if py.startswith("/") and os.path.exists(py)]
+    unique = {os.path.normpath(p) for p in found if p}
+    return sorted(unique, key=lambda p: (env_label(p).lower(), p))
+
+
+def local_envs(project_dir: str) -> List[str]:
+    """Virtualenvs directly inside a project folder (.venv, venv, ...)."""
+    root = glob.escape(project_dir)
+    found = (glob.glob(os.path.join(root, "*", "pyvenv.cfg"))
+             + glob.glob(os.path.join(root, ".*", "pyvenv.cfg")))
+    prefixes = [os.path.dirname(cfg) for cfg in found]
+    return sorted(p for p in prefixes
+                  if os.path.isfile(os.path.join(p, "bin", "activate")))
 
 
 def discover() -> List[Project]:
